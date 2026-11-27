@@ -1,0 +1,69 @@
+{
+  "schemaVersion": 1,
+  "modelId": "ruri-v3",
+  "repository": "sirasagi62/ruri-v3-130m-ONNX",
+  "revision": "main",
+  "artifactSetHash": "2c4a62fabf46ce105c2c82b60e04eb47702b327a568f1b8de74094a03ea59b5b",
+  "fingerprint": "2c4a62fabf46ce105c2c82b60e04eb47702b327a568f1b8de74094a03ea59b5b",
+  "license": {
+    "id": "apache-2.0"
+  },
+  "profile": {
+    "vision": false,
+    "audio": false,
+    "pooling": "cls",
+    "dtype": "q4",
+    "dimension": 512,
+    "preprocessingVersion": "modernbert-input-v1",
+    "prefixVersion": "ruri-prefix-v1",
+    "normalizationVersion": "l2-f64-le-f32-v1",
+    "inputContractVersion": 1
+  },
+  "assets": [
+    {
+      "path": "onnx/model_q4.onnx",
+      "source": "model_q4.onnx",
+      "bytes": 259991121,
+      "sha256": "ecfb50ecdc550acb97837e69bddd7abb08abdae578eb26b3ea4c24df9b5e80f8",
+      "role": "text-graph",
+      "mime": "application/octet-stream",
+      "license": "apache-2.0"
+    },
+    {
+      "path": "config.json",
+      "source": "config.json",
+      "bytes": 1342,
+      "sha256": "b792f92249673d6f892cf01a3c256e8635edb2871ef1a14a11437ba590335472",
+      "role": "model-config",
+      "mime": "application/json",
+      "license": "apache-2.0"
+    },
+    {
+      "path": "tokenizer.json",
+      "source": "tokenizer.json",
+      "bytes": 6724873,
+      "sha256": "0a94ac9a0a02c067bdef25b72ae9f4ee33f48f552e55988d444f6d25eeb1d062",
+      "role": "tokenizer",
+      "mime": "application/json",
+      "license": "apache-2.0"
+    },
+    {
+      "path": "tokenizer_config.json",
+      "source": "tokenizer_config.json",
+      "bytes": 3779,
+      "sha256": "34004511993472f15c7202074284c57788c161fb6567de164b8e0c0266f155e4",
+      "role": "tokenizer-config",
+      "mime": "application/json",
+      "license": "apache-2.0"
+    },
+    {
+      "path": "special_tokens_map.json",
+      "source": "special_tokens_map.json",
+      "bytes": 968,
+      "sha256": "30bf8256f9a1eb3287af2a9b7940465e29a38aad4a459a3e773bb3a14bd34c0f",
+      "role": "special-tokens",
+      "mime": "application/json",
+      "license": "apache-2.0"
+    }
+  ]
+}

@@ -45,7 +45,9 @@ const serveEmbeddingWasmAssets = (): Plugin => ({
       }
       if (normalizedUrl.startsWith('/dist/') || normalizedUrl.startsWith('/manifests/')) {
         const relativePath = normalizedUrl.replace(/^\//, '')
-        const candidatePath = resolve(pkgRoot, relativePath)
+        const localCandidate = resolve(relativePath)
+        const pkgCandidate = resolve(pkgRoot, relativePath)
+        const candidatePath = existsSync(localCandidate) ? localCandidate : pkgCandidate
         if (existsSync(candidatePath)) {
           setSecurityHeaders()
           if (cleanUrl.endsWith('.mjs') || cleanUrl.endsWith('.js')) {
@@ -122,6 +124,10 @@ export default defineConfig(async ({ command }) => {
           },
           {
             src: 'node_modules/@nojaja/sqlite-vec1-embeddinggemma2-wasm/manifests/*',
+            dest: './manifests'
+          },
+          {
+            src: 'manifests/*',
             dest: './manifests'
           },
           { src: 'src/pwa/manifest.webmanifest', dest: './' },

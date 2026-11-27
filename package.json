@@ -51,7 +51,7 @@
     "vue-eslint-parser": "^9.4.0"
   },
   "dependencies": {
-    "@nojaja/sqlite-vec1-embeddinggemma2-wasm": "^0.0.1-build4",
+    "@nojaja/sqlite-vec1-embeddinggemma2-wasm": "^0.0.1-alpha.7",
     "buffer": "^6.0.3",
     "csv-parse": "^5.6.0",
     "csv-stringify": "^6.5.2",

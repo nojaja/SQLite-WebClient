@@ -379,7 +379,19 @@ class SQLiteManager {
           throw new Error('sqlite3EmbeddingWorkerPromiser が利用できません');
         }
         const promiser = await promiserFn({
-          embedding: { model: { network: 'allow' } }
+          embedding: {
+            model: { network: 'allow' },
+            defaultModel: 'ruri-v3',
+            models: {
+              'ruri-v3': {
+                manifestUrl: '/manifests/ruri-v3.json'
+              },
+              'embeddinggemma-2': {
+                dimension: 768,
+                dtype: 'q4'
+              }
+            }
+          }
         });
         const openRes = await promiser('open', { filename: ':memory:' });
         SQLiteManager._promiserInstance = promiser;
@@ -393,11 +405,12 @@ class SQLiteManager {
   /**
    * 指定されたテキスト群のベクトルを Dedicated Worker で一括推論しキャッシュに格納する。
    * @param texts 推論対象テキスト配列
+   * @param model モデル名（省略時は 'ruri-v3'）
    * @param onProgress 進捗コールバック (現在件数, 合計件数)
    */
-  async fetchEmbeddings(texts: string[], onProgress?: (current: number, total: number) => void) {
+  async fetchEmbeddings(texts: string[], model = 'ruri-v3', onProgress?: (current: number, total: number) => void) {
     const missing = texts.filter(
-      (t) => typeof t === 'string' && t.trim().length > 0 && !this._embeddingCache.has(t)
+      (t) => typeof t === 'string' && t.trim().length > 0 && !this._embeddingCache.has(`${model}:${t}`) && !this._embeddingCache.has(t)
     );
     if (missing.length === 0) return;
 
@@ -408,11 +421,12 @@ class SQLiteManager {
       for (const text of missing) {
         const res = await promiser('exec', {
           dbId,
-          sql: 'SELECT embedding(?);',
-          bind: [text]
+          sql: 'SELECT embedding(?, ?);',
+          bind: [text, model]
         });
         const rawBlob = res.result?.resultRows?.[0]?.[0];
         if (rawBlob instanceof Uint8Array) {
+          this._embeddingCache.set(`${model}:${text}`, rawBlob);
           this._embeddingCache.set(text, rawBlob);
         }
         count++;
@@ -424,15 +438,87 @@ class SQLiteManager {
   }
 
   /**
+   * クエリ文字列からモデル名を検出する（例: VECTOR(512, 'ruri-v3') や embedding('...', 'model')）。
+   * @param query SQL クエリ
+   * @returns 検出されたモデル名（デフォルトは 'ruri-v3'）
+   */
+  private static detectModelFromQuery(query: string): string {
+    const vectorDefMatch = /VECTOR\s*\(\s*\d+\s*,\s*['"]?([a-zA-Z0-9_-]+)['"]?\s*\)/i.exec(query);
+    if (vectorDefMatch) return vectorDefMatch[1];
+    const funcModelMatch = /embedding(?:_query)?\s*\([^,)]+,\s*['"]([a-zA-Z0-9_-]+)['"]\s*\)/i.exec(query);
+    if (funcModelMatch) return funcModelMatch[1];
+    return 'ruri-v3';
+  }
+
+  /**
+   * クエリ内のリテラル文字列 embedding('...') を抽出してモデルごとに分類する。
+   * @param query SQL クエリ
+   * @param defaultModel デフォルトモデル名
+   * @returns モデルごとのテキスト配列マップ
+   */
+  private static extractLiteralEmbeddings(query: string, defaultModel: string): Map<string, string[]> {
+    const literalRegex = /embedding\s*\(\s*'((?:''|[^'])*)'(?:\s*,\s*'([a-zA-Z0-9_-]+)')?\s*\)/gi;
+    let match: RegExpExecArray | null;
+    const literalMap = new Map<string, string[]>();
+    while ((match = literalRegex.exec(query)) !== null) {
+      const text = match[1].replace(/''/g, "'");
+      const model = match[2] || defaultModel;
+      if (!literalMap.has(model)) literalMap.set(model, []);
+      literalMap.get(model)!.push(text);
+    }
+    return literalMap;
+  }
+
+  /**
+   * 2つの float32 ベクトル間のコサイン距離 (1 - cosSim) を計算する。
+   * @param a ベクトル A
+   * @param b ベクトル B
+   * @returns コサイン距離、または無効時 null
+   */
+  private static calculateCosineDistance(a: unknown, b: unknown): number | null {
+    if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array)) return null;
+    if (a.byteLength !== b.byteLength || a.byteLength === 0 || a.byteLength % 4 !== 0) return null;
+    const len = a.byteLength / 4;
+    const viewA = new DataView(a.buffer, a.byteOffset, a.byteLength);
+    const viewB = new DataView(b.buffer, b.byteOffset, b.byteLength);
+    let dot = 0;
+    let normASq = 0;
+    let normBSq = 0;
+    for (let i = 0; i < len; i++) {
+      const valA = viewA.getFloat32(i * 4, true);
+      const valB = viewB.getFloat32(i * 4, true);
+      dot += valA * valB;
+      normASq += valA * valA;
+      normBSq += valB * valB;
+    }
+    if (normASq <= 0 || normBSq <= 0) return null;
+    const cosSim = dot / (Math.sqrt(normASq) * Math.sqrt(normBSq));
+    return 1 - Math.max(-1, Math.min(1, cosSim));
+  }
+
+  /**
    * メインスレッド SQLite インスタンスに embedding / DISTANCE UDF を登録する。
    */
   registerEmbeddingUdfs() {
     if (!this.db || typeof this.db.createFunction !== 'function') return;
 
+    /**
+     * キャッシュからテキストの埋め込みベクトルを取得する UDF 実装。
+     * @param _ctx SQLite コンテキスト
+     * @param args 引数配列 ([text, model?])
+     * @returns ベクトル BLOB または null
+     */
     const embeddingUdf = (_ctx: unknown, ...args: unknown[]) => {
       const text = args.length > 0 ? args[0] : null;
       if (typeof text !== 'string') return null;
-      return this._embeddingCache.get(text) || null;
+      const model = args.length > 1 && typeof args[1] === 'string' ? args[1] : 'ruri-v3';
+      return (
+        this._embeddingCache.get(`${model}:${text}`) ||
+        this._embeddingCache.get(`ruri-v3:${text}`) ||
+        this._embeddingCache.get(`embeddinggemma-2:${text}`) ||
+        this._embeddingCache.get(text) ||
+        null
+      );
     };
 
     try {
@@ -443,54 +529,53 @@ class SQLiteManager {
         xFunc: (...args: unknown[]) => unknown;
       }) => void;
 
-      createFn.call(this.db, {
-        name: 'embedding',
-        arity: 1,
-        xFunc: embeddingUdf
-      });
-      createFn.call(this.db, {
-        name: 'embedding',
-        arity: 2,
-        xFunc: embeddingUdf
-      });
-      createFn.call(this.db, {
-        name: 'embedding_query',
-        arity: 1,
-        xFunc: embeddingUdf
-      });
-      createFn.call(this.db, {
-        name: 'embedding_query',
-        arity: 2,
-        xFunc: embeddingUdf
-      });
+      for (const name of ['embedding', 'embedding_query']) {
+        createFn.call(this.db, { name, arity: 1, xFunc: embeddingUdf });
+        createFn.call(this.db, { name, arity: 2, xFunc: embeddingUdf });
+      }
 
-      // コサイン距離関数 DISTANCE(a, b)
       createFn.call(this.db, {
         name: 'DISTANCE',
         arity: 2,
-        xFunc: (_ctx: unknown, a: unknown, b: unknown) => {
-          if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array)) return null;
-          if (a.byteLength !== b.byteLength || a.byteLength === 0 || a.byteLength % 4 !== 0) return null;
-          const len = a.byteLength / 4;
-          const viewA = new DataView(a.buffer, a.byteOffset, a.byteLength);
-          const viewB = new DataView(b.buffer, b.byteOffset, b.byteLength);
-          let dot = 0;
-          let normASq = 0;
-          let normBSq = 0;
-          for (let i = 0; i < len; i++) {
-            const valA = viewA.getFloat32(i * 4, true);
-            const valB = viewB.getFloat32(i * 4, true);
-            dot += valA * valB;
-            normASq += valA * valA;
-            normBSq += valB * valB;
-          }
-          if (normASq <= 0 || normBSq <= 0) return null;
-          const cosSim = dot / (Math.sqrt(normASq) * Math.sqrt(normBSq));
-          return 1 - Math.max(-1, Math.min(1, cosSim));
-        }
+        xFunc: (_ctx: unknown, a: unknown, b: unknown) => SQLiteManager.calculateCosineDistance(a, b)
       });
     } catch (err) {
       console.warn('Embedding UDF 登録に失敗しました:', err);
+    }
+  }
+
+  /**
+   * カラム参照 embedding(カラム名) を含むクエリの推論処理を実行する。
+   * @param query SQL クエリ
+   * @param defaultModel デフォルトモデル名
+   * @param onProgress 進捗コールバック
+   */
+  private async processColumnEmbeddings(query: string, defaultModel: string, onProgress?: (msg: string) => void) {
+    const colMatch = /embedding\s*\(\s*([a-zA-Z0-9_".]+)(?:\s*,\s*'([a-zA-Z0-9_-]+)')?\s*\)/i.exec(query);
+    const fromMatch = /FROM\s+([a-zA-Z0-9_".]+(?:\s*\.\s*[a-zA-Z0-9_".]+)?)/i.exec(query);
+    if (!colMatch || !fromMatch || !this.db) return;
+
+    const colExpr = colMatch[1].trim();
+    const colModel = colMatch[2] || defaultModel;
+    const fromExpr = fromMatch[1].replace(/;.*$/, '').trim();
+
+    try {
+      onProgress?.('推論対象テキストを抽出中...');
+      const selectSql = `SELECT DISTINCT ${colExpr} AS _emb_col FROM ${fromExpr} WHERE ${colExpr} IS NOT NULL AND trim(cast(${colExpr} as text)) != ''`;
+      const [res] = this.db.exec(selectSql);
+      if (res && res.values) {
+        const texts = res.values
+          .map((row) => (row[0] !== null && row[0] !== undefined ? String(row[0]) : ''))
+          .filter((t) => t.trim().length > 0);
+        if (texts.length > 0) {
+          onProgress?.(`ベクトル推論中 (${colModel}): 0/${texts.length} 件`);
+          await this.fetchEmbeddings(texts, colModel, (curr, total) => {
+            onProgress?.(`ベクトル推論中 (${colModel}): ${curr}/${total} 件`);
+          });
+        }
+      }
+    } catch (err) {
+      console.warn('事前 embedding 抽出クエリの実行に失敗しました:', err);
     }
   }
 
@@ -504,46 +589,16 @@ class SQLiteManager {
 
     this.registerEmbeddingUdfs();
 
-    // 1. リテラル文字列 embedding('...')
-    const literalRegex = /embedding\s*\(\s*'((?:''|[^'])*)'\s*\)/gi;
-    let match: RegExpExecArray | null;
-    const literalTexts: string[] = [];
-    while ((match = literalRegex.exec(query)) !== null) {
-      literalTexts.push(match[1].replace(/''/g, "'"));
-    }
-    if (literalTexts.length > 0) {
-      await this.fetchEmbeddings(literalTexts, (curr, total) => {
-        onProgress?.(`ベクトル推論中: ${curr}/${total} 件`);
+    const detectedModel = SQLiteManager.detectModelFromQuery(query);
+    const literalMap = SQLiteManager.extractLiteralEmbeddings(query, detectedModel);
+
+    for (const [model, texts] of literalMap.entries()) {
+      await this.fetchEmbeddings(texts, model, (curr, total) => {
+        onProgress?.(`ベクトル推論中 (${model}): ${curr}/${total} 件`);
       });
     }
 
-    // 2. カラム式 embedding(カラム名)
-    // 例: SELECT ... embedding(DESCRIPTION) FROM dataset."Frameworx_DB_Model_21_0.ETOM_2"
-    const colMatch = /embedding\s*\(\s*([a-zA-Z0-9_".]+)\s*\)/i.exec(query);
-    const fromMatch = /FROM\s+([a-zA-Z0-9_".]+(?:\s*\.\s*[a-zA-Z0-9_".]+)?)/i.exec(query);
-
-    if (colMatch && fromMatch && this.db) {
-      const colExpr = colMatch[1].trim();
-      const fromExpr = fromMatch[1].replace(/;.*$/, '').trim();
-      try {
-        onProgress?.('推論対象テキストを抽出中...');
-        const selectSql = `SELECT DISTINCT ${colExpr} AS _emb_col FROM ${fromExpr} WHERE ${colExpr} IS NOT NULL AND trim(cast(${colExpr} as text)) != ''`;
-        const [res] = this.db.exec(selectSql);
-        if (res && res.values) {
-          const texts = res.values
-            .map((row) => (row[0] !== null && row[0] !== undefined ? String(row[0]) : ''))
-            .filter((t) => t.trim().length > 0);
-          if (texts.length > 0) {
-            onProgress?.(`ベクトル推論中: 0/${texts.length} 件`);
-            await this.fetchEmbeddings(texts, (curr, total) => {
-              onProgress?.(`ベクトル推論中: ${curr}/${total} 件`);
-            });
-          }
-        }
-      } catch (err) {
-        console.warn('事前 embedding 抽出クエリの実行に失敗しました:', err);
-      }
-    }
+    await this.processColumnEmbeddings(query, detectedModel, onProgress);
   }
 
   /**
