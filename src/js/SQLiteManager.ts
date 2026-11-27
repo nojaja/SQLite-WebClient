@@ -470,34 +470,7 @@ class SQLiteManager {
   }
 
   /**
-   * 2つの float32 ベクトル間のコサイン距離 (1 - cosSim) を計算する。
-   * @param a ベクトル A
-   * @param b ベクトル B
-   * @returns コサイン距離、または無効時 null
-   */
-  private static calculateCosineDistance(a: unknown, b: unknown): number | null {
-    if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array)) return null;
-    if (a.byteLength !== b.byteLength || a.byteLength === 0 || a.byteLength % 4 !== 0) return null;
-    const len = a.byteLength / 4;
-    const viewA = new DataView(a.buffer, a.byteOffset, a.byteLength);
-    const viewB = new DataView(b.buffer, b.byteOffset, b.byteLength);
-    let dot = 0;
-    let normASq = 0;
-    let normBSq = 0;
-    for (let i = 0; i < len; i++) {
-      const valA = viewA.getFloat32(i * 4, true);
-      const valB = viewB.getFloat32(i * 4, true);
-      dot += valA * valB;
-      normASq += valA * valA;
-      normBSq += valB * valB;
-    }
-    if (normASq <= 0 || normBSq <= 0) return null;
-    const cosSim = dot / (Math.sqrt(normASq) * Math.sqrt(normBSq));
-    return 1 - Math.max(-1, Math.min(1, cosSim));
-  }
-
-  /**
-   * メインスレッド SQLite インスタンスに embedding / DISTANCE UDF を登録する。
+   * メインスレッド SQLite インスタンスに embedding UDF を登録する。
    */
   registerEmbeddingUdfs() {
     if (!this.db || typeof this.db.createFunction !== 'function') return;
@@ -533,12 +506,6 @@ class SQLiteManager {
         createFn.call(this.db, { name, arity: 1, xFunc: embeddingUdf });
         createFn.call(this.db, { name, arity: 2, xFunc: embeddingUdf });
       }
-
-      createFn.call(this.db, {
-        name: 'DISTANCE',
-        arity: 2,
-        xFunc: (_ctx: unknown, a: unknown, b: unknown) => SQLiteManager.calculateCosineDistance(a, b)
-      });
     } catch (err) {
       console.warn('Embedding UDF 登録に失敗しました:', err);
     }
