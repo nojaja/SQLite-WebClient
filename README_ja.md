@@ -8,7 +8,7 @@
 
 ## プロジェクト概要
 
-SQLite-WebClientは、[@sqlite.org/sqlite-wasm](https://www.npmjs.com/package/@sqlite.org/sqlite-wasm)を使用してブラウザ上でSQLiteデータベースを操作できるWebアプリケーションです。すべての処理がクライアントサイドで完結し、プライバシーとセキュリティに配慮した設計となっています。
+SQLite-WebClientは、[@nojaja/sqlite-vec1-embeddinggemma2-wasm](https://www.npmjs.com/package/@nojaja/sqlite-vec1-embeddinggemma2-wasm)を使用してブラウザ上でSQLiteデータベースを操作できるWebアプリケーションです。すべての処理がクライアントサイドで完結し、プライバシーとセキュリティに配慮した設計となっています。
 
 ## プロジェクト構造
 
@@ -32,7 +32,7 @@ SQLite-WebClient/
 ## 技術スタック
 
 ### コア依存関係
-- **[@sqlite.org/sqlite-wasm](https://www.npmjs.com/package/@sqlite.org/sqlite-wasm)** (^3.45.3-build3) - SQLite公式WebAssembly実装
+- **[@nojaja/sqlite-vec1-embeddinggemma2-wasm](https://www.npmjs.com/package/@nojaja/sqlite-vec1-embeddinggemma2-wasm)** (^0.0.1) - SQLite official vec1 and EmbeddingGemma 2 WebAssembly実装
 - **[dbgate-query-splitter](https://www.npmjs.com/package/dbgate-query-splitter)** (^4.11.4) - SQLクエリの分割処理
 - **path-browserify** (^1.0.1) - ブラウザ環境でのパス処理
 - **process** (^0.11.10) - Node.js互換プロセスポリフィル
@@ -214,7 +214,7 @@ npm run dev
 
 ### WebAssemblyの初期化
 
-SQLite-WebClientは[@sqlite.org/sqlite-wasm](https://sqlite.org/wasm)の公式実装を使用しています。初期化プロセス：
+SQLite-WebClientは[@nojaja/sqlite-vec1-embeddinggemma2-wasm](https://www.npmjs.com/package/@nojaja/sqlite-vec1-embeddinggemma2-wasm)の実装を使用しています。初期化プロセス：
 
 1. WASMモジュールのロード
 2. 環境検出（ブラウザ/Node.js）

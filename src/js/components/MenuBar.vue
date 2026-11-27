@@ -1,4 +1,4 @@
-﻿<template>
+<template>
   <div id="menu-bar" class="menu-bar">
     <div class="menu-group" id="file-group">
       <button id="new-db-button" class="menu-button" @click="$emit('new-db')">
@@ -21,10 +21,13 @@
       <button id="save-query-button" class="menu-button" @click="$emit('save-query')">
         <span class="material-symbols-outlined">save</span> Save Query
       </button>
-      <button id="run-button" class="menu-button" @click="$emit('run-query')">
-        <span class="material-symbols-outlined">play_arrow</span> Run
+      <button id="run-button" class="menu-button" :class="{ 'is-running': isRunning }" :disabled="isRunning" @click="$emit('run-query')">
+        <span class="material-symbols-outlined" :class="{ 'icon-spin': isRunning }">
+          {{ isRunning ? 'progress_activity' : 'play_arrow' }}
+        </span>
+        {{ isRunning ? 'Running...' : 'Run' }}
       </button>
-      <button id="show-plan-button" class="menu-button" @click="$emit('show-query-plan')">
+      <button id="show-plan-button" class="menu-button" :disabled="isRunning" @click="$emit('show-query-plan')">
         <span class="material-symbols-outlined">account_tree</span> Query Plan
       </button>
       <button id="format-query-button" class="menu-button" @click="$emit('format-query')">
@@ -40,6 +43,15 @@
 </template>
 
 <script setup lang="ts">
+withDefaults(
+  defineProps<{
+    isRunning?: boolean;
+  }>(),
+  {
+    isRunning: false
+  }
+);
+
 defineEmits<{
   'new-db': [];
   'open-db': [];
@@ -53,3 +65,23 @@ defineEmits<{
   'open-help': [];
 }>();
 </script>
+
+<style scoped>
+.icon-spin {
+  animation: menu-icon-spin 1s linear infinite;
+}
+
+@keyframes menu-icon-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.menu-button.is-running {
+  opacity: 0.85;
+  cursor: wait;
+}
+</style>

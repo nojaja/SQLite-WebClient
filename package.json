@@ -12,6 +12,7 @@
     "type-check": "tsc --noEmit",
     "test": "jest --config jest.unit.config.js",
     "test:ci": "jest --config jest.coverage.config.js",
+    "test:ruri": "node -e \"const { buildSync } = require('esbuild'); buildSync({ entryPoints: ['scripts/verify-ruri-extension.ts'], outfile: '.build/verify-ruri-extension.js', bundle: true, packages: 'external', platform: 'node', format: 'cjs', target: 'node22' }); require('./.build/verify-ruri-extension.js');\"",
     "test:playwright": "playwright test",
     "lint": "eslint src/js",
     "depcruise": "depcruise --config .dependency-cruiser.js src/js",
@@ -50,7 +51,7 @@
     "vue-eslint-parser": "^9.4.0"
   },
   "dependencies": {
-    "@sqlite.org/sqlite-wasm": "^3.45.3-build3",
+    "@nojaja/sqlite-vec1-embeddinggemma2-wasm": "^0.0.1-build4",
     "buffer": "^6.0.3",
     "csv-parse": "^5.6.0",
     "csv-stringify": "^6.5.2",

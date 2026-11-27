@@ -1,6 +1,12 @@
 // SQLite モジュールをインポート
-import { default as init } from '@sqlite.org/sqlite-wasm';
+import init, * as embeddingWasmPkg from '@nojaja/sqlite-vec1-embeddinggemma2-wasm';
 import * as sourceMapSupport from 'source-map-support';
+
+const sqlite3EmbeddingWorkerPromiser = (embeddingWasmPkg as unknown as {
+  sqlite3EmbeddingWorkerPromiser?: (config?: Record<string, unknown>) => Promise<
+    (type: string, args?: Record<string, unknown>) => Promise<{ result: { dbId?: string; resultRows?: unknown[][] } }>
+  >;
+}).sqlite3EmbeddingWorkerPromiser;
 import path from 'path';
 import * as fs from 'fs';
 import { splitQuery, sqliteSplitterOptions } from 'dbgate-query-splitter';
@@ -28,6 +34,9 @@ interface Sqlite3OoDb {
   prepare: (sql: string) => Sqlite3Stmt;
   exec: (args: { sql: string; bind?: unknown; rowMode?: string; callback?: (row: Record<string, unknown>) => void } | string, bind?: unknown) => Array<{ columns: string[]; values: unknown[][] }>;
   close: () => void;
+  changes?: () => number;
+  selectValue?: (sql: string, bind?: unknown) => unknown;
+  createFunction?: (name: string, func: (...args: unknown[]) => unknown, opts?: { arity?: number; directOnly?: boolean }) => void;
 }
 
 /** sqlite3 WASM CAPI サブセット */
@@ -61,6 +70,10 @@ class SQLiteManager {
   db: Sqlite3OoDb | null;
   currentFilename: string;
   _attachedFiles: Record<string, string>;
+  private _embeddingCache: Map<string, Uint8Array>;
+  private static _promiserInstance: ((type: string, args?: Record<string, unknown>) => Promise<{ result: { dbId?: string; resultRows?: unknown[][] } }>) | null = null;
+  private static _promiserDbId: string | null = null;
+  private static _promiserPromise: Promise<void> | null = null;
 
   /**
    * SQLiteManagerインスタンスを初期化して返す。
@@ -102,10 +115,36 @@ class SQLiteManager {
         }
       });
     } else { // ブラウザ環境
-      sqlite3 = await (init as unknown as (opts: Record<string, unknown>) => Promise<Sqlite3Instance>)({
+      /**
+       * WASM ファイルの解決先パスを決定するハンドラ
+       * @param file ファイル名
+       * @returns 解決後の URL パス
+       */
+      const defaultLocateFile = (file: string) => {
+        if (file === 'sqlite3.wasm') {
+          return '/sqlite3.wasm';
+        }
+        return file;
+      };
+      const initOpts: Record<string, unknown> = {
         print: options.print || (() => { }),
-        printErr: options.printErr || (() => { })
-      });
+        printErr: options.printErr || (() => { }),
+        locateFile: options.locateFile || defaultLocateFile
+      };
+      if (options.embedding) {
+        initOpts.embedding = options.embedding;
+      }
+      try {
+        sqlite3 = await (init as unknown as (opts: Record<string, unknown>) => Promise<Sqlite3Instance>)(initOpts);
+      } catch (err) {
+        if (initOpts.embedding) {
+          console.warn('推論セッション初期化に失敗したため、基本モードで起動します:', err);
+          delete initOpts.embedding;
+          sqlite3 = await (init as unknown as (opts: Record<string, unknown>) => Promise<Sqlite3Instance>)(initOpts);
+        } else {
+          throw err;
+        }
+      }
     }
 
     const sqlite3Instance = new SQLiteManager(sqlite3, options);
@@ -126,6 +165,7 @@ class SQLiteManager {
     this.db = null;
     this.currentFilename = '';
     this._attachedFiles = {};
+    this._embeddingCache = new Map();
   }
 
 
@@ -166,6 +206,7 @@ class SQLiteManager {
     this.db = new this.sqlite3.oo1.DB(this.currentFilename, 'c');
     // 接続を張り直したら attached 管理も初期化する
     this._attachedFiles = {};
+
     // sqlite3_instanceにoriginalプロパティを作成
     this.original = { db: {} };
     // 元のprepareメソッドを保存
@@ -204,11 +245,13 @@ class SQLiteManager {
 
     /**
      * db.execをオーバーライドして結果を配列形式で返す。
-     * @param sql SQL 文字列
-     * @param bind バインドパラメータ
+     * @param sqlOrOpts SQL 文字列 または オプションオブジェクト
+     * @param maybeBind バインドパラメータ
      * @returns クエリ実行結果の配列
      */
-    this.db.exec = (sql: string, bind?: unknown) => {
+    this.db.exec = (sqlOrOpts: string | { sql: string; bind?: unknown }, maybeBind?: unknown) => {
+      const sql = typeof sqlOrOpts === 'object' ? sqlOrOpts.sql : sqlOrOpts;
+      const bind = typeof sqlOrOpts === 'object' && 'bind' in sqlOrOpts ? sqlOrOpts.bind : maybeBind;
       const results: unknown[][] = [];
       let columnNames: string[] = [];
       /**
@@ -227,6 +270,8 @@ class SQLiteManager {
       });
       return [{ columns: columnNames, values: results }];
     };
+
+    this.registerEmbeddingUdfs();
   }
 
   /**
@@ -254,21 +299,41 @@ class SQLiteManager {
   }
 
   /**
+   * プレフィックスのないキーに対応するバインドパラメータ名を解決する。
+   * @param pointer ステートメントポインタ
+   * @param key キー名
+   * @returns 解決されたパラメータキー
+   */
+  private resolveParamKey(pointer: unknown, key: string): string {
+    const prefixes = ['$', ':', '@'];
+    for (const prefix of prefixes) {
+      if (this.sqlite3?.capi?.sqlite3_bind_parameter_index(pointer, `${prefix}${key}`) !== 0) {
+        return `${prefix}${key}`;
+      }
+    }
+    return `$${key}`;
+  }
+
+  /**
    * ヘルパーメソッド：バインドオブジェクトをフィルタリングしてバインドする
    * @param stmt SQLite ステートメントオブジェクト
    * @param bindObject バインドするオブジェクト
    * @returns フィルタリング済みバインドオブジェクト
    */
   filteredBindObject(stmt: Sqlite3Stmt, bindObject: unknown) {
-    if (bindObject && typeof bindObject === 'object') {
-      const dollarBindObject = Object.fromEntries(
-        Object.entries(bindObject).map(([key, value]) => [key.startsWith('$') ? key : `$${key}`, value])
-      );
-      return Object.fromEntries(
-        Object.entries(dollarBindObject).filter(([key]) => this.sqlite3.capi.sqlite3_bind_parameter_index(stmt.pointer, key) !== 0)
-      );
+    if (!bindObject || typeof bindObject !== 'object') {
+      return bindObject;
     }
-    return bindObject;
+
+    const candidates: [string, unknown][] = Object.entries(bindObject).map(([key, value]) => {
+      const isPrefixed = key.startsWith('$') || key.startsWith(':') || key.startsWith('@');
+      const paramKey = isPrefixed ? key : this.resolveParamKey(stmt.pointer, key);
+      return [paramKey, value];
+    });
+
+    return Object.fromEntries(
+      candidates.filter(([key]) => this.sqlite3?.capi?.sqlite3_bind_parameter_index(stmt.pointer, key) !== 0)
+    );
   }
 
   /**
@@ -296,23 +361,218 @@ class SQLiteManager {
   }
 
   /**
+   * Dedicated Worker (sqlite3EmbeddingWorkerPromiser) を取得または遅延初期化する。
+   * @returns Promiser インスタンスとオープン済みインメモリ DB ID
+   */
+  private static async getOrInitPromiser() {
+    if (SQLiteManager._promiserInstance && SQLiteManager._promiserDbId) {
+      return { promiser: SQLiteManager._promiserInstance, dbId: SQLiteManager._promiserDbId };
+    }
+    if (!SQLiteManager._promiserPromise) {
+      SQLiteManager._promiserPromise = (async () => {
+        let promiserFn = sqlite3EmbeddingWorkerPromiser;
+        if (typeof promiserFn !== 'function') {
+          const mod = await import('@nojaja/sqlite-vec1-embeddinggemma2-wasm');
+          promiserFn = (mod as unknown as { sqlite3EmbeddingWorkerPromiser?: typeof sqlite3EmbeddingWorkerPromiser }).sqlite3EmbeddingWorkerPromiser;
+        }
+        if (typeof promiserFn !== 'function') {
+          throw new Error('sqlite3EmbeddingWorkerPromiser が利用できません');
+        }
+        const promiser = await promiserFn({
+          embedding: { model: { network: 'allow' } }
+        });
+        const openRes = await promiser('open', { filename: ':memory:' });
+        SQLiteManager._promiserInstance = promiser;
+        SQLiteManager._promiserDbId = openRes.result.dbId;
+      })();
+    }
+    await SQLiteManager._promiserPromise;
+    return { promiser: SQLiteManager._promiserInstance!, dbId: SQLiteManager._promiserDbId! };
+  }
+
+  /**
+   * 指定されたテキスト群のベクトルを Dedicated Worker で一括推論しキャッシュに格納する。
+   * @param texts 推論対象テキスト配列
+   * @param onProgress 進捗コールバック (現在件数, 合計件数)
+   */
+  async fetchEmbeddings(texts: string[], onProgress?: (current: number, total: number) => void) {
+    const missing = texts.filter(
+      (t) => typeof t === 'string' && t.trim().length > 0 && !this._embeddingCache.has(t)
+    );
+    if (missing.length === 0) return;
+
+    try {
+      const { promiser, dbId } = await SQLiteManager.getOrInitPromiser();
+      let count = 0;
+      onProgress?.(0, missing.length);
+      for (const text of missing) {
+        const res = await promiser('exec', {
+          dbId,
+          sql: 'SELECT embedding(?);',
+          bind: [text]
+        });
+        const rawBlob = res.result?.resultRows?.[0]?.[0];
+        if (rawBlob instanceof Uint8Array) {
+          this._embeddingCache.set(text, rawBlob);
+        }
+        count++;
+        onProgress?.(count, missing.length);
+      }
+    } catch (err) {
+      console.warn('Dedicated Worker 推論の実行に失敗しました:', err);
+    }
+  }
+
+  /**
+   * メインスレッド SQLite インスタンスに embedding / DISTANCE UDF を登録する。
+   */
+  registerEmbeddingUdfs() {
+    if (!this.db || typeof this.db.createFunction !== 'function') return;
+
+    const embeddingUdf = (_ctx: unknown, ...args: unknown[]) => {
+      const text = args.length > 0 ? args[0] : null;
+      if (typeof text !== 'string') return null;
+      return this._embeddingCache.get(text) || null;
+    };
+
+    try {
+      const createFn = this.db.createFunction as unknown as (opt: {
+        name: string;
+        arity?: number;
+        directOnly?: boolean;
+        xFunc: (...args: unknown[]) => unknown;
+      }) => void;
+
+      createFn.call(this.db, {
+        name: 'embedding',
+        arity: 1,
+        xFunc: embeddingUdf
+      });
+      createFn.call(this.db, {
+        name: 'embedding',
+        arity: 2,
+        xFunc: embeddingUdf
+      });
+      createFn.call(this.db, {
+        name: 'embedding_query',
+        arity: 1,
+        xFunc: embeddingUdf
+      });
+      createFn.call(this.db, {
+        name: 'embedding_query',
+        arity: 2,
+        xFunc: embeddingUdf
+      });
+
+      // コサイン距離関数 DISTANCE(a, b)
+      createFn.call(this.db, {
+        name: 'DISTANCE',
+        arity: 2,
+        xFunc: (_ctx: unknown, a: unknown, b: unknown) => {
+          if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array)) return null;
+          if (a.byteLength !== b.byteLength || a.byteLength === 0 || a.byteLength % 4 !== 0) return null;
+          const len = a.byteLength / 4;
+          const viewA = new DataView(a.buffer, a.byteOffset, a.byteLength);
+          const viewB = new DataView(b.buffer, b.byteOffset, b.byteLength);
+          let dot = 0;
+          let normASq = 0;
+          let normBSq = 0;
+          for (let i = 0; i < len; i++) {
+            const valA = viewA.getFloat32(i * 4, true);
+            const valB = viewB.getFloat32(i * 4, true);
+            dot += valA * valB;
+            normASq += valA * valA;
+            normBSq += valB * valB;
+          }
+          if (normASq <= 0 || normBSq <= 0) return null;
+          const cosSim = dot / (Math.sqrt(normASq) * Math.sqrt(normBSq));
+          return 1 - Math.max(-1, Math.min(1, cosSim));
+        }
+      });
+    } catch (err) {
+      console.warn('Embedding UDF 登録に失敗しました:', err);
+    }
+  }
+
+  /**
+   * クエリ実行前に embedding() 呼び出しを検知し、対象テキストの推論結果を事前生成してキャッシュする。
+   * @param query SQL クエリ
+   * @param onProgress 進捗メッセージコールバック
+   */
+  private async prepareEmbeddingForQuery(query: string, onProgress?: (msg: string) => void) {
+    if (!query.toLowerCase().includes('embedding(')) return;
+
+    this.registerEmbeddingUdfs();
+
+    // 1. リテラル文字列 embedding('...')
+    const literalRegex = /embedding\s*\(\s*'((?:''|[^'])*)'\s*\)/gi;
+    let match: RegExpExecArray | null;
+    const literalTexts: string[] = [];
+    while ((match = literalRegex.exec(query)) !== null) {
+      literalTexts.push(match[1].replace(/''/g, "'"));
+    }
+    if (literalTexts.length > 0) {
+      await this.fetchEmbeddings(literalTexts, (curr, total) => {
+        onProgress?.(`ベクトル推論中: ${curr}/${total} 件`);
+      });
+    }
+
+    // 2. カラム式 embedding(カラム名)
+    // 例: SELECT ... embedding(DESCRIPTION) FROM dataset."Frameworx_DB_Model_21_0.ETOM_2"
+    const colMatch = /embedding\s*\(\s*([a-zA-Z0-9_".]+)\s*\)/i.exec(query);
+    const fromMatch = /FROM\s+([a-zA-Z0-9_".]+(?:\s*\.\s*[a-zA-Z0-9_".]+)?)/i.exec(query);
+
+    if (colMatch && fromMatch && this.db) {
+      const colExpr = colMatch[1].trim();
+      const fromExpr = fromMatch[1].replace(/;.*$/, '').trim();
+      try {
+        onProgress?.('推論対象テキストを抽出中...');
+        const selectSql = `SELECT DISTINCT ${colExpr} AS _emb_col FROM ${fromExpr} WHERE ${colExpr} IS NOT NULL AND trim(cast(${colExpr} as text)) != ''`;
+        const [res] = this.db.exec(selectSql);
+        if (res && res.values) {
+          const texts = res.values
+            .map((row) => (row[0] !== null && row[0] !== undefined ? String(row[0]) : ''))
+            .filter((t) => t.trim().length > 0);
+          if (texts.length > 0) {
+            onProgress?.(`ベクトル推論中: 0/${texts.length} 件`);
+            await this.fetchEmbeddings(texts, (curr, total) => {
+              onProgress?.(`ベクトル推論中: ${curr}/${total} 件`);
+            });
+          }
+        }
+      } catch (err) {
+        console.warn('事前 embedding 抽出クエリの実行に失敗しました:', err);
+      }
+    }
+  }
+
+  /**
    * SQL クエリを実行して結果を返す。
    * @param query 実行する SQL クエリ文字列
    * @param bind バインドパラメータ（省略可）
+   * @param onProgress 進捗メッセージコールバック（省略可）
    * @returns クエリ実行結果の配列
    */
-  executeQuery(query: string, bind?: unknown) {
+  async executeQuery(query: string, bind?: unknown, onProgress?: (msg: string) => void) {
     const results: Record<string, unknown>[] = [];
     try {
+      await this.prepareEmbeddingForQuery(query, onProgress);
       const statements = this.splitStatements(query);
-      for (const stmtSql of statements) {
+      for (let i = 0; i < statements.length; i++) {
+        const stmtSql = statements[i];
+        if (statements.length > 1) {
+          onProgress?.(`クエリ実行中 (${i + 1}/${statements.length})...`);
+        } else {
+          onProgress?.('クエリ実行中...');
+        }
         try {
           const [result] = this.db.exec(stmtSql, bind);
           if (result && result.columns && result.columns.length > 0) {
             const resultMap = result.values.map((vals: unknown[]) => Object.fromEntries(result.columns.map((c: string, i: number) => [c, vals[i]])));
             results.push({ success: true, results: resultMap, columns: result.columns });
           } else {
-            results.push({ success: true, info: {} });
+            const changes = typeof this.db.changes === 'function' ? this.db.changes() : 0;
+            results.push({ success: true, info: { changes } });
           }
         } catch (error: unknown) {
           results.push({ success: false, error: SQLiteManager.toErrorMessage(error) });

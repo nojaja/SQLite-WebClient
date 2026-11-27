@@ -140,3 +140,6 @@ dist
 /test-results
 playwright-result.json
 /docs/chat
+/model
+/.build
+

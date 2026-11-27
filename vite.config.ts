@@ -1,7 +1,7 @@
-import { defineConfig, type Plugin } from 'vite'
+import { defineConfig, searchForWorkspaceRoot, type Plugin } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import { nodePolyfills } from 'vite-plugin-node-polyfills'
-import { readFileSync } from 'fs'
+import { readFileSync, existsSync } from 'fs'
 import { resolve } from 'path'
 import { createRequire } from 'module'
 
@@ -11,19 +11,53 @@ const monacoEditorPlugin = require('vite-plugin-monaco-editor').default as (opts
 
 const pkg = JSON.parse(readFileSync('./package.json', 'utf-8'))
 
+const pkgRoot = resolve('node_modules/@nojaja/sqlite-vec1-embeddinggemma2-wasm')
+const wasmPath = existsSync(resolve(pkgRoot, 'dist/sqlite3.wasm'))
+  ? 'node_modules/@nojaja/sqlite-vec1-embeddinggemma2-wasm/dist/sqlite3.wasm'
+  : 'node_modules/@nojaja/sqlite-vec1-embeddinggemma2-wasm/dist/sqlite3.wasm'
+
 /**
- * Dev サーバーで SQLite WASM ファイルを /sqlite3.wasm として提供する
- * node_modules からファイルを直接配信するインラインプラグイン
+ * Dev サーバーで SQLite WASM および推論 Worker / マニフェストファイルを提供する
  */
-const serveSqliteWasm = (): Plugin => ({
-  name: 'serve-sqlite-wasm',
+const serveEmbeddingWasmAssets = (): Plugin => ({
+  name: 'serve-embedding-wasm-assets',
   configureServer(server) {
     server.middlewares.use((req, res, next) => {
-      if (req.url === '/sqlite3.wasm') {
-        const wasmPath = resolve('node_modules/@sqlite.org/sqlite-wasm/sqlite-wasm/jswasm/sqlite3.wasm')
+      const setSecurityHeaders = () => {
+        res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin')
+        res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp')
+        res.setHeader('Access-Control-Allow-Origin', '*')
+      }
+
+      const cleanUrl = req.url ? req.url.split('?')[0] : ''
+      if (cleanUrl === '/sqlite3.wasm' || cleanUrl?.endsWith('/sqlite3.wasm')) {
+        const fullWasmPath = resolve(wasmPath)
+        setSecurityHeaders()
         res.setHeader('Content-Type', 'application/wasm')
-        res.end(readFileSync(wasmPath))
+        res.end(readFileSync(fullWasmPath))
         return
+      }
+
+      // /dist/ (workers, vendor, ort, image 等), /manifests/ へのアクセスを配信
+      let normalizedUrl = cleanUrl
+      if (normalizedUrl.startsWith('/dist/dist/')) {
+        normalizedUrl = normalizedUrl.replace('/dist/dist/', '/dist/')
+      }
+      if (normalizedUrl.startsWith('/dist/') || normalizedUrl.startsWith('/manifests/')) {
+        const relativePath = normalizedUrl.replace(/^\//, '')
+        const candidatePath = resolve(pkgRoot, relativePath)
+        if (existsSync(candidatePath)) {
+          setSecurityHeaders()
+          if (cleanUrl.endsWith('.mjs') || cleanUrl.endsWith('.js')) {
+            res.setHeader('Content-Type', 'application/javascript')
+          } else if (cleanUrl.endsWith('.json')) {
+            res.setHeader('Content-Type', 'application/json')
+          } else if (cleanUrl.endsWith('.wasm')) {
+            res.setHeader('Content-Type', 'application/wasm')
+          }
+          res.end(readFileSync(candidatePath))
+          return
+        }
       }
       next()
     })
@@ -63,12 +97,32 @@ export default defineConfig(async ({ command }) => {
       monacoEditorPlugin({
         languageWorkers: ['editorWorkerService']
       }),
-      serveSqliteWasm(),
+      serveEmbeddingWasmAssets(),
       viteStaticCopy({
         targets: [
           {
-            src: 'node_modules/@sqlite.org/sqlite-wasm/sqlite-wasm/jswasm/sqlite3.wasm',
+            src: wasmPath,
             dest: './'
+          },
+          {
+            src: 'node_modules/@nojaja/sqlite-vec1-embeddinggemma2-wasm/dist/workers/*',
+            dest: './dist/workers'
+          },
+          {
+            src: 'node_modules/@nojaja/sqlite-vec1-embeddinggemma2-wasm/dist/vendor/*',
+            dest: './dist/vendor'
+          },
+          {
+            src: 'node_modules/@nojaja/sqlite-vec1-embeddinggemma2-wasm/dist/image/*',
+            dest: './dist/image'
+          },
+          {
+            src: 'node_modules/@nojaja/sqlite-vec1-embeddinggemma2-wasm/dist/ort/*',
+            dest: './dist/ort'
+          },
+          {
+            src: 'node_modules/@nojaja/sqlite-vec1-embeddinggemma2-wasm/manifests/*',
+            dest: './manifests'
           },
           { src: 'src/pwa/manifest.webmanifest', dest: './' },
           { src: 'src/pwa/service-worker.js', dest: './' },
@@ -85,12 +139,18 @@ export default defineConfig(async ({ command }) => {
     resolve: {
       alias: {
         'vue$': 'vue/dist/vue.esm-bundler.js',
-        'source-map-support': resolve('src/js/shims/sourceMapSupport.ts')
+        'source-map-support': resolve('src/js/shims/sourceMapSupport.ts'),
+        'vite-plugin-node-polyfills/shims': resolve('node_modules/vite-plugin-node-polyfills/shims')
       }
     },
     server: {
       port: 9000,
       open: false,
+      fs: {
+        allow: [
+          searchForWorkspaceRoot(process.cwd())
+        ]
+      },
       headers: {
         'Cross-Origin-Opener-Policy': 'same-origin',
         'Cross-Origin-Embedder-Policy': 'require-corp'
@@ -117,7 +177,7 @@ export default defineConfig(async ({ command }) => {
       }
     },
     optimizeDeps: {
-      exclude: ['@sqlite.org/sqlite-wasm']
+      exclude: ['@nojaja/sqlite-vec1-embeddinggemma2-wasm']
     }
   }
 })

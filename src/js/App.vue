@@ -1,6 +1,7 @@
 <template>
     <div id="app-container" class="app-container">
         <MenuBar
+            :is-running="isExecuting"
             @open-help="showHelpModal = true"
             @new-db="handleNewDb"
             @open-db="handleOpenDb"
@@ -55,7 +56,7 @@
                 </ul>
                 <h3>Used Libraries and Licenses</h3>
                 <ul>
-                    <li><a href="https://www.npmjs.com/package/@sqlite.org/sqlite-wasm" target="_blank">@sqlite.org/sqlite-wasm</a> (Apache-2.0)</li>
+                    <li><a href="https://www.npmjs.com/package/@nojaja/sqlite-vec1-embeddinggemma2-wasm" target="_blank">@nojaja/sqlite-vec1-embeddinggemma2-wasm</a> (Apache-2.0)</li>
                     <li><a href="https://www.npmjs.com/package/tabulator-tables" target="_blank">Tabulator</a> (MIT)</li>
                     <li><a href="https://www.npmjs.com/package/dbgate-query-splitter" target="_blank">dbgate-query-splitter</a> (MIT)</li>
                 </ul>
@@ -94,7 +95,8 @@ let db: SQLiteManager | null = null;
 let dbReady: Promise<SQLiteManager> | null = null;
 let currentDbPath = 'Untitled.db';
 let mainHidden = false;
-let queryExecutionSerial = 0;
+const queryExecutionSerial = ref(0);
+const isExecuting = ref(false);
 const DB_FILE_ACCEPT = '.db,.sqlite,.sqlite3,.db3';
 const DB_FILE_NAME_PATTERN = /\.(db|sqlite|sqlite3|db3)$/i;
 
@@ -308,24 +310,26 @@ type QueryResultItem = { success: boolean; results?: Record<string, unknown>[]; 
  * @param total 全クエリ数
  * @param executionId 実行シリアル ID
  * @param messages メッセージ収集配列
+ * @param duration クエリ所要時間の表示文字列
  * @returns 結果セットが存在する場合 true
  */
-const processResultItem = (result: QueryResultItem, idx: number, total: number, executionId: number, messages: string[]): boolean => {
+const processResultItem = (result: QueryResultItem, idx: number, total: number, executionId: number, messages: string[], duration?: string): boolean => {
+    const timeInfo = duration ? ` (${duration}秒)` : '';
     if (result.success && result.results?.length) {
         const tableId = `results-table-${executionId}-${idx + 1}`;
         const label = total === 1 ? 'Results' : `Results${idx + 1}`;
         mainAreaRef.value?.addResultTab(label, tableId);
         mainAreaRef.value?.setResultGridData(tableId, result as { columns: string[]; results: Record<string, unknown>[] });
-        messages.push(`クエリ${idx + 1}: ${result.results.length} 行の結果`);
+        messages.push(`クエリ${idx + 1}: ${result.results.length} 行の結果${timeInfo}`);
         return true;
     }
     if (result.success) {
-        const msg = `クエリ${idx + 1}を実行しました: ${result.info?.changes ?? 0} 行に影響`;
+        const msg = `クエリ${idx + 1}を実行しました: ${result.info?.changes ?? 0} 行に影響${timeInfo}`;
         showSuccess(msg);
         messages.push(msg);
         return false;
     }
-    const err = `クエリ${idx + 1}エラー: ${result.error}`;
+    const err = `クエリ${idx + 1}エラー: ${result.error}${timeInfo}`;
     showError(err);
     messages.push(err);
     return false;
@@ -345,31 +349,59 @@ const executeQueryHandler = async (queryModifier?: (q: string) => string, errorM
     const query = mainAreaRef.value?.getActiveQuery()?.trim();
     if (!query) { showError('実行するクエリを入力してください'); return; }
 
-    queryExecutionSerial += 1;
-    const executionId = queryExecutionSerial;
+    if (isExecuting.value) return;
+    isExecuting.value = true;
+
+    queryExecutionSerial.value += 1;
+    const executionId = queryExecutionSerial.value;
     mainAreaRef.value?.clearResultTabs();
     await nextTick();
 
+    const startTime = performance.now();
+    let currentStatusText = 'クエリを実行中...';
+    statusBarRef.value?.setRunning(currentStatusText);
+
+    // 経過秒数を定期更新するインターバル
+    const timerInterval = setInterval(() => {
+        if (!isExecuting.value) return;
+        const elapsed = ((performance.now() - startTime) / 1000).toFixed(1);
+        statusBarRef.value?.setRunning(`${currentStatusText} (${elapsed}s)`);
+    }, 200);
+
+    const onProgress = (msg: string) => {
+        currentStatusText = msg;
+        const elapsed = ((performance.now() - startTime) / 1000).toFixed(1);
+        statusBarRef.value?.setRunning(`${currentStatusText} (${elapsed}s)`);
+    };
+
     try {
         const execQuery = queryModifier ? queryModifier(query) : query;
-        const results = dbInst.executeQuery(execQuery) as QueryResultItem[];
+        const results = (await dbInst.executeQuery(execQuery, undefined, onProgress)) as QueryResultItem[];
+        clearInterval(timerInterval);
+        const totalDuration = ((performance.now() - startTime) / 1000).toFixed(2);
         const messages: string[] = [];
         let anyResult = false;
 
         for (let idx = 0; idx < results.length; idx++) {
-            if (processResultItem(results[idx], idx, results.length, executionId, messages)) {
+            if (processResultItem(results[idx], idx, results.length, executionId, messages, totalDuration)) {
                 anyResult = true;
             }
         }
 
+        messages.push(`所要時間: ${totalDuration} 秒`);
         mainAreaRef.value?.setMessages(messages);
         if (!anyResult) {
             mainAreaRef.value?.switchResultTab('messages-tab');
         }
     } catch (error) {
+        clearInterval(timerInterval);
         const msg = errorMsg ? `${errorMsg}: ${(error as Error).message}` : `クエリ実行中にエラーが発生しました: ${(error as Error).message}`;
         showError(msg);
         mainAreaRef.value?.setMessages(msg);
+    } finally {
+        clearInterval(timerInterval);
+        isExecuting.value = false;
+        statusBarRef.value?.clearRunning();
     }
 };
 
@@ -402,9 +434,9 @@ const handleNewDb = async () => {
         const dbInst = await getDb();
         await dbInst.import(null);
         ensureDatasetDatabase(dbInst);
-        dbInst.executeQuery(`CREATE TABLE IF NOT EXISTS test (col1 INTEGER PRIMARY KEY, col2 TEXT)`);
-        dbInst.executeQuery(`INSERT OR IGNORE INTO test VALUES (1, '111')`);
-        dbInst.executeQuery(`INSERT OR IGNORE INTO test VALUES (2, '222')`);
+        await dbInst.executeQuery(`CREATE TABLE IF NOT EXISTS test (col1 INTEGER PRIMARY KEY, col2 TEXT)`);
+        await dbInst.executeQuery(`INSERT OR IGNORE INTO test VALUES (1, '111')`);
+        await dbInst.executeQuery(`INSERT OR IGNORE INTO test VALUES (2, '222')`);
         setDbStatus('new_database.db');
         mainHidden = false;
         showSuccess(`新しいデータベース 'new_database.db' を作成しました`);

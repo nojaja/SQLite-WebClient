@@ -8,7 +8,7 @@ A fully functional SQLite client running in the browser. Using WebAssembly techn
 
 ## Project Overview
 
-SQLite-WebClient is a web application that allows you to manipulate SQLite databases in your browser using [@sqlite.org/sqlite-wasm](https://www.npmjs.com/package/@sqlite.org/sqlite-wasm). All processing is completed on the client side, with a design that prioritizes privacy and security.
+SQLite-WebClient is a web application that allows you to manipulate SQLite databases in your browser using [@nojaja/sqlite-vec1-embeddinggemma2-wasm](https://www.npmjs.com/package/@nojaja/sqlite-vec1-embeddinggemma2-wasm). All processing is completed on the client side, with a design that prioritizes privacy and security.
 
 ## Project Structure
 
@@ -32,7 +32,7 @@ SQLite-WebClient/
 ## Technology Stack
 
 ### Core Dependencies
-- **[@sqlite.org/sqlite-wasm](https://www.npmjs.com/package/@sqlite.org/sqlite-wasm)** (^3.45.3-build3) - Official SQLite WebAssembly implementation
+- **[@nojaja/sqlite-vec1-embeddinggemma2-wasm](https://www.npmjs.com/package/@nojaja/sqlite-vec1-embeddinggemma2-wasm)** (^0.0.1) - SQLite official vec1 and EmbeddingGemma 2 WebAssembly implementation
 - **[dbgate-query-splitter](https://www.npmjs.com/package/dbgate-query-splitter)** (^4.11.4) - SQL query splitting
 - **path-browserify** (^1.0.1) - Path handling for browser environment
 - **process** (^0.11.10) - Node.js compatible process polyfill
@@ -88,7 +88,7 @@ SQLite-WebClient/
 
 2. **Install dependencies**
    ```bash
-   npm install
+   npm install --ignore-scripts
    ```
 
 3. **Start development server**
@@ -214,7 +214,7 @@ npm run dev
 
 ### WebAssembly Initialization
 
-SQLite-WebClient uses the official implementation of [@sqlite.org/sqlite-wasm](https://sqlite.org/wasm). Initialization process:
+SQLite-WebClient uses the implementation of [@nojaja/sqlite-vec1-embeddinggemma2-wasm](https://www.npmjs.com/package/@nojaja/sqlite-vec1-embeddinggemma2-wasm). Initialization process:
 
 1. Load WASM module
 2. Environment detection (browser/Node.js)
